@@ -4,6 +4,16 @@ import pcbnew
 baseUrl = 'https://aisler.net'
 commentLineIdx = 3
 pollingInterval = 0.5
+oauthClientName = 'AISLER Push for KiCad'
+# Pre-registered OAuth client ID, leave empty to use dynamic client registration
+oauthClientId = ''
+# AISLER requires a scope and currently only advertises this one
+# (see https://aisler.net/.well-known/oauth-authorization-server)
+oauthScope = 'mcp:tools'
+# Seconds to wait for the user to sign in to AISLER in the browser
+oauthTimeout = 300
+tokenStoreFilename = 'aisler-push-for-kicad.json'
+mcpProtocolVersion = '2025-06-18'
 netlistFilename = 'netlist.ipc'
 componentsFilename = 'components.json'
 odbFilename = 'odb'

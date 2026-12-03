@@ -10,6 +10,10 @@ import tempfile
 from threading import Thread
 from .result_event import *
 from .config import *
+from .auth import AislerAuth, AuthError
+from .mcp_client import AislerMcp, McpError, McpToolError, McpUnauthorized
+
+UNEXPECTED_ERROR = 'We encountered an unexpected error. Please push again and contact the support if the error persists.'
 
 
 class PushThread(Thread):
@@ -158,15 +162,38 @@ class PushThread(Thread):
         shutil.rmtree(temp_dir, ignore_errors = True)
 
     def push_to_webservice(self, zip_file, project_id, board):
+        try:
+            self.upload(zip_file, project_id, board)
+        except AuthError as e:
+            self.report(-1, str(e))
+        except requests.exceptions.RequestException:
+            self.report(-1, 'Could not connect to AISLER. Please check your internet connection and push again.')
+        except Exception as e:
+            # Never leave the dialog waiting forever, and say what happened for the support
+            self.report(-1, '%s (%s: %s)' % (UNEXPECTED_ERROR, type(e).__name__, e))
+
+    def failure(self, step, rsp):
+        # Names the step and AISLER's request ID, so the support can find the request
+        details = '%s: HTTP %d' % (step, rsp.status_code)
+        request_id = rsp.headers.get('X-Request-Id')
+        if request_id:
+            details += ', request ' + request_id
+        return '%s (%s)' % (UNEXPECTED_ERROR, details)
+
+    def upload(self, zip_file, project_id, board):
         title_block = board.GetTitleBlock()
 
         self.report(60, 'Uploading...')
         if project_id:
-            data = {}
-            data['upload_url'] = baseUrl + '/p/' + project_id + '/uploads.json'
+            # Adding revisions to existing projects requires the user to be signed in
+            auth = AislerAuth(self.report)
+            upload_url = self.project_upload_url(project_id, auth)
+            if not upload_url:
+                return
         else:
             rsp = requests.get(baseUrl + '/p/new.json?ref=KiCadPush')
             data = json.loads(rsp.content)
+            upload_url = data['upload_url']
             if not title_block.GetComment(commentLineIdx):
                 title_block.SetComment(commentLineIdx, 'AISLER Project ID: ' + data['project_id'])
 
@@ -174,13 +201,16 @@ class PushThread(Thread):
         if title == '':
             title = os.path.splitext(os.path.basename(board.GetFileName()))[0]
 
-        files = {'upload[file]': open(zip_file, 'rb')}
-        rsp = requests.post(data['upload_url'], files=files, data={ 'upload[title]': title })
+        # The upload URL is signed by AISLER, so the upload itself needs no further authentication
+        self.report(60, 'Uploading...')
+        with open(zip_file, 'rb') as f:
+            rsp = requests.post(
+                upload_url,
+                files={'upload[file]': f},
+                data={'upload[title]': title})
 
-        # Explicitly handle deleted projects
-        if rsp.status_code == 404:
-            message = 'Your AISLER project could not be found. Did you delete it or start over? If so, remove the reference from the comment block in PCB Page Settings and push again.'
-            self.report(-1, message)
+        if not rsp.ok:
+            self.report(-1, self.failure('upload', rsp))
             return
 
         urls = json.loads(rsp.content)
@@ -189,13 +219,16 @@ class PushThread(Thread):
         message = ''
         while progress < 100:
             time.sleep(pollingInterval)
-            status = None
+            # Like the upload, the status needs no authentication. Do not send the token: AISLER
+            # only supports it at its MCP server, other endpoints may fail with it.
+            poll = requests.get(urls['callback'])
             try:
-                status = requests.get(urls['callback']).json()
+                status = poll.json()
             except requests.exceptions.JSONDecodeError:
-                progress = -1
-                message = 'We encountered an unexpected error. Please push again and contact the support if the error persists.'
-                break
+                status = None
+            if not isinstance(status, dict) or 'progress' not in status:
+                self.report(-1, self.failure('status', poll))
+                return
 
             progress = status['progress']
             message = status['message']
@@ -208,6 +241,44 @@ class PushThread(Thread):
         if progress != -1:
             webbrowser.open(urls['redirect'])
 
+    def project_upload_url(self, project_id, auth):
+        # AISLER hands out a short-lived upload URL for the project that is bound to the signed
+        # in user through its MCP server, the interface AISLER offers to applications using OAuth
+        try:
+            result = self.call_tool(auth, 'import_data_to_project', {'project_id': project_id})
+        except McpToolError as e:
+            message = 'AISLER could not add a revision to project %s: %s If you deleted the project or it belongs to another AISLER account, remove the reference from the comment block in PCB Page Settings and push again to create a new project.' % (project_id, str(e).rstrip('.') + '.')
+            self.report(-1, message)
+            return None
+        except McpError as e:
+            self.report(-1, '%s (%s)' % (UNEXPECTED_ERROR, e))
+            return None
+
+        content = result.get('structuredContent') or {}
+        upload_url = content.get('import_url')
+        if not upload_url:
+            self.report(-1, '%s (import_data_to_project returned no import URL)' % UNEXPECTED_ERROR)
+            return None
+
+        # For projects it cannot find in the user's account, AISLER silently starts a new
+        # project instead. Never upload there, the board would keep referencing the old one.
+        if content.get('project_id') != project_id:
+            message = 'Your AISLER project %s could not be found in your AISLER account. If you deleted it or started over, remove the reference from the comment block in PCB Page Settings and push again. If it belongs to another AISLER account, delete %s in your KiCad settings directory to sign in with that account.' % (project_id, tokenStoreFilename)
+            self.report(-1, message)
+            return None
+        return upload_url
+
+    def call_tool(self, auth, name, arguments):
+        for _ in range(2):
+            # May ask the user to sign in, so do this before reporting the upload
+            access_token = auth.get_access_token()
+            self.report(60, 'Uploading...')
+            try:
+                return AislerMcp(access_token).call_tool(name, arguments)
+            except McpUnauthorized:
+                # Token was revoked or expired early, sign in again once
+                auth.invalidate()
+        raise AuthError('Signing in to AISLER failed. Please push again.')
 
     def report(self, progress, message=None):
         wx.PostEvent(self.wxObject, ResultEvent(progress, message))
